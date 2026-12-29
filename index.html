@@ -611,7 +611,7 @@
         <p><b>Rotation des références</b> (menu •••) : classe les références par quantité totale sortie en Préparation, pour repérer ce qui part vite (ou pas du tout).</p>
         <p><b>Inventaire annuel</b> (onglet en haut) : scanne d'abord le code-barres d'un rayon — impossible de compter quoi que ce soit avant. Une fois ouvert, il liste tout ce qui doit s'y trouver (via Emplacements) et "Terminer le rayon" reste bloqué tant qu'il en manque. "Voir le rapport global" additionne les rayons terminés et affiche les écarts avec le stock système, exportables ou corrigeables en un clic (code de correction requis).</p>
         <p><b>Prénom</b> : sert à savoir qui a compté quoi (affiché sur les lignes et dans les exports), et à voir qui d'autre a l'app ouverte en même temps. <button id="btnChangeUserName" style="display:inline; background:none; border:none; padding:0; margin:0; font-size:12.5px; font-family:inherit; color:var(--accent); font-weight:700;">Ton prénom : <span id="userNameDisplay">(non défini)</span> — toucher pour changer</button></p>
-        <p style="color:var(--text-faint); font-size:11px; margin-top:14px;">Version de l'app : <b id="appVersion">v88 — 25/09</b></p>
+        <p style="color:var(--text-faint); font-size:11px; margin-top:14px;">Version de l'app : <b id="appVersion">v89 — 29/12</b></p>
       </div>
     </div>
   </div>
@@ -1135,7 +1135,6 @@
   var LOW_STOCK_THRESHOLD_KEY = 'scanette_low_stock_threshold_v1';
   var CORRECTION_PIN_KEY = 'scanette_correction_pin_v1';
   var INVENTORY_CODE_KEY = 'scanette_inventory_code_v1';
-  var INVENTORY_CODE_DEFAULT = 'bellecave2026*';
   var PREP_SESSION_KEY = 'scanette_prep_session_v1';
   var INVENTORY_SHELVES_KEY = 'scanette_inventory_shelves_v1';
   var PIN_KEY = 'scanette_pin_v1';
@@ -1175,6 +1174,7 @@
     try{ localStorage.setItem(USERNAME_KEY, currentUser); }catch(e){}
     renderUserName();
     if(presenceChannel) presenceChannel.track({ name: currentUser || 'Collègue' });
+    if(db && currentUser){ syncCorrectionPinForUser(currentUser); syncInventoryCodeForUser(currentUser); }
   }
   function renderUserName(){
     var el = document.getElementById('userNameDisplay');
@@ -1241,6 +1241,16 @@
           if(onDone) onDone();
         });
       });
+    });
+  }
+  // Les codes personnels (correction de stock, Inventaire) sont rattachés au
+  // prénom : on l'exige avant de les créer/vérifier plutôt que de les rattacher
+  // à un appareil.
+  function ensureUserName(){
+    if(currentUser) return Promise.resolve(currentUser);
+    toast('Indique ton prénom pour continuer');
+    return new Promise(function(resolve){
+      askUserName(function(){ resolve(currentUser || null); });
     });
   }
 
@@ -1461,8 +1471,6 @@
   var SUPABASE_KEY = 'sb_publishable_xxdT_igdGriNkQeM28vhzQ_6q3AI7SU';
   var db = null;
   var catalogMigrated = false;
-  var sharedCorrectionPin = null; // code d'accès partagé pour les corrections de stock, synchronisé via app_settings
-  var sharedInventoryCode = null; // code d'accès partagé pour l'onglet Inventaire, synchronisé via app_settings
   var inventoryUnlockedThisSession = false; // redemandé au reverrouillage de l'app, pas à chaque clic d'onglet
 
   function setSyncIndicator(on){
@@ -1519,8 +1527,7 @@
       initSharedStock();
       initSharedAnomalies();
       initSharedStockMovements();
-      initSharedCorrectionPin();
-      initSharedInventoryCode();
+      if(currentUser){ syncCorrectionPinForUser(currentUser); syncInventoryCodeForUser(currentUser); }
       initSharedBLQueue();
     }catch(e){
       console.error(e);
@@ -4820,140 +4827,167 @@
     downloadFile('rotation_' + new Date().toISOString().slice(0, 10) + '.csv', blob);
   });
 
-  /* ================= Correction manuelle de stock (protégée par code partagé) ================= */
-  // Le code est synchronisé via app_settings (comme le catalogue) : une fois
-  // créé sur un appareil, c'est le même code partout, pas un code par
-  // appareil que n'importe qui pourrait recréer de son côté.
-  async function initSharedCorrectionPin(){
+  /* ================= Correction manuelle de stock (code personnel) =================
+     Un code par prénom plutôt qu'un code unique partagé par toute l'équipe :
+     le prénom est déjà unique (cf. registered_names), donc chacun crée son
+     propre code au premier essai, et le changer ne touche que soi. Stocké
+     dans app_settings sous la clé "stock_correction_pin:<prénom>". Si cet
+     appareil avait déjà l'ancien code partagé (avant ce changement), il
+     devient automatiquement le code personnel du prénom actif — pas besoin
+     de le recréer. */
+  function correctionPinDbKey(name){ return 'stock_correction_pin:' + name; }
+  function correctionPinLocalKey(name){ return CORRECTION_PIN_KEY + ':' + name; }
+  function getLocalCorrectionPin(name){
+    if(!name) return null;
+    try{ return localStorage.getItem(correctionPinLocalKey(name)); }catch(e){ return null; }
+  }
+  function setLocalCorrectionPin(name, value){
+    try{ localStorage.setItem(correctionPinLocalKey(name), value); }catch(e){}
+  }
+  function writeCorrectionPin(name, value){
     if(!db) return;
+    db.from('app_settings').upsert({ key: correctionPinDbKey(name), value: value, updated_at: new Date().toISOString() })
+      .then(function(res){ if(res.error) console.error(res.error); });
+  }
+  var correctionPinChannel = null;
+  async function syncCorrectionPinForUser(name){
+    if(!db || !name) return;
     try{
-      var res = await db.from('app_settings').select('value').eq('key', 'stock_correction_pin').maybeSingle();
+      var res = await db.from('app_settings').select('value').eq('key', correctionPinDbKey(name)).maybeSingle();
       if(res.error) throw res.error;
       if(res.data && res.data.value){
-        sharedCorrectionPin = res.data.value;
-        try{ localStorage.setItem(CORRECTION_PIN_KEY, sharedCorrectionPin); }catch(e){}
-      } else {
-        // Rien en base : si cet appareil avait déjà un code local (créé
-        // avant la synchronisation du code), on le pousse comme code de
-        // départ pour toute l'équipe, plutôt que de forcer une recréation.
-        var local = null;
-        try{ local = localStorage.getItem(CORRECTION_PIN_KEY); }catch(e){}
-        if(local){
-          sharedCorrectionPin = local;
-          writeCorrectionPin(local);
-        }
+        setLocalCorrectionPin(name, res.data.value);
+      } else if(!getLocalCorrectionPin(name)){
+        var legacy = null;
+        try{ legacy = localStorage.getItem(CORRECTION_PIN_KEY); }catch(e){}
+        if(legacy){ setLocalCorrectionPin(name, legacy); writeCorrectionPin(name, legacy); }
       }
     }catch(e){ console.error(e); return; }
-    db.channel('correction-pin-changes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'app_settings', filter: 'key=eq.stock_correction_pin' }, function(payload){
+    if(correctionPinChannel){ db.removeChannel(correctionPinChannel); correctionPinChannel = null; }
+    correctionPinChannel = db.channel('correction-pin-changes-' + name)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'app_settings', filter: 'key=eq.' + correctionPinDbKey(name) }, function(payload){
         var row = payload.new;
         if(!row || !row.value) return;
-        sharedCorrectionPin = row.value;
-        try{ localStorage.setItem(CORRECTION_PIN_KEY, row.value); }catch(e){}
+        setLocalCorrectionPin(name, row.value);
       })
       .subscribe();
   }
-  function writeCorrectionPin(value){
-    if(!db) return;
-    db.from('app_settings').upsert({ key: 'stock_correction_pin', value: value, updated_at: new Date().toISOString() })
-      .then(function(res){ if(res.error) console.error(res.error); });
-  }
   function askCorrectionPin(){
-    var stored = sharedCorrectionPin;
-    if(!stored){
-      try{ stored = localStorage.getItem(CORRECTION_PIN_KEY); }catch(e){}
-    }
-    if(!stored){
-      return askInput('Crée le code d\'accès partagé pour les corrections de stock', '', 'numeric').then(function(code1){
-        if(!code1) return false;
-        return askInput('Confirme le code', '', 'numeric').then(function(code2){
-          if(!code2 || code1 !== code2){ toast('Les codes ne correspondent pas'); return false; }
-          sharedCorrectionPin = code1;
-          try{ localStorage.setItem(CORRECTION_PIN_KEY, code1); }catch(e){}
-          writeCorrectionPin(code1);
-          toast(db ? 'Code de correction créé — partagé avec toute l\'équipe' : 'Code créé sur cet appareil (hors ligne) — sera partagé une fois reconnecté');
-          return true;
+    return ensureUserName().then(function(name){
+      if(!name) return false;
+      var stored = getLocalCorrectionPin(name);
+      if(!stored){
+        return askInput('Crée ton code personnel pour les corrections de stock', '', 'numeric').then(function(code1){
+          if(!code1) return false;
+          return askInput('Confirme le code', '', 'numeric').then(function(code2){
+            if(!code2 || code1 !== code2){ toast('Les codes ne correspondent pas'); return false; }
+            setLocalCorrectionPin(name, code1);
+            writeCorrectionPin(name, code1);
+            toast(db ? 'Code personnel créé pour ' + name : 'Code créé sur cet appareil (hors ligne) — sera synchronisé une fois reconnecté');
+            return true;
+          });
         });
+      }
+      return askInput('Ton code pour corriger le stock', '', 'numeric').then(function(code){
+        if(code !== null && code === stored) return true;
+        if(code !== null) toast('Code incorrect');
+        return false;
       });
-    }
-    return askInput('Code d\'accès pour corriger le stock', '', 'numeric').then(function(code){
-      if(code !== null && code === stored) return true;
-      if(code !== null) toast('Code incorrect');
-      return false;
     });
   }
   function changeCorrectionPin(){
     askCorrectionPin().then(function(ok){
       if(!ok) return;
+      var name = currentUser;
       askInput('Nouveau code à 4 chiffres', '', 'numeric').then(function(code1){
         if(!code1) return;
         askInput('Confirme le nouveau code', '', 'numeric').then(function(code2){
           if(!code2 || code1 !== code2){ toast('Les codes ne correspondent pas'); return; }
-          sharedCorrectionPin = code1;
-          try{ localStorage.setItem(CORRECTION_PIN_KEY, code1); }catch(e){}
-          writeCorrectionPin(code1);
-          toast('Code de correction changé pour toute l\'équipe');
+          setLocalCorrectionPin(name, code1);
+          writeCorrectionPin(name, code1);
+          toast('Ton code de correction a été changé');
         });
       });
     });
   }
 
-  /* ================= Code d'accès partagé pour l'onglet Inventaire =================
-     Même principe que le code de correction de stock (synchronisé via
-     app_settings), mais un code à part, choisi par l'utilisateur plutôt que
-     créé à la volée. Redemandé une fois par session (jusqu'au verrouillage
-     de l'app), pas à chaque clic sur l'onglet. */
-  async function initSharedInventoryCode(){
+  /* ================= Code d'accès personnel pour l'onglet Inventaire =================
+     Même principe que le code de correction de stock : un code par prénom,
+     plus un code unique partagé par toute l'équipe. Redemandé une fois par
+     session (jusqu'au verrouillage de l'app), pas à chaque clic sur l'onglet. */
+  function inventoryCodeDbKey(name){ return 'inventory_access_code:' + name; }
+  function inventoryCodeLocalKey(name){ return INVENTORY_CODE_KEY + ':' + name; }
+  function getLocalInventoryCode(name){
+    if(!name) return null;
+    try{ return localStorage.getItem(inventoryCodeLocalKey(name)); }catch(e){ return null; }
+  }
+  function setLocalInventoryCode(name, value){
+    try{ localStorage.setItem(inventoryCodeLocalKey(name), value); }catch(e){}
+  }
+  function writeInventoryCode(name, value){
     if(!db) return;
+    db.from('app_settings').upsert({ key: inventoryCodeDbKey(name), value: value, updated_at: new Date().toISOString() })
+      .then(function(res){ if(res.error) console.error(res.error); });
+  }
+  var inventoryCodeChannel = null;
+  async function syncInventoryCodeForUser(name){
+    if(!db || !name) return;
     try{
-      var res = await db.from('app_settings').select('value').eq('key', 'inventory_access_code').maybeSingle();
+      var res = await db.from('app_settings').select('value').eq('key', inventoryCodeDbKey(name)).maybeSingle();
       if(res.error) throw res.error;
       if(res.data && res.data.value){
-        sharedInventoryCode = res.data.value;
-        try{ localStorage.setItem(INVENTORY_CODE_KEY, sharedInventoryCode); }catch(e){}
-      } else {
-        // Rien en base encore : on initialise avec le code choisi par l'équipe.
-        sharedInventoryCode = INVENTORY_CODE_DEFAULT;
-        writeInventoryCode(INVENTORY_CODE_DEFAULT);
-        try{ localStorage.setItem(INVENTORY_CODE_KEY, INVENTORY_CODE_DEFAULT); }catch(e){}
+        setLocalInventoryCode(name, res.data.value);
+      } else if(!getLocalInventoryCode(name)){
+        var legacy = null;
+        try{ legacy = localStorage.getItem(INVENTORY_CODE_KEY); }catch(e){}
+        if(legacy){ setLocalInventoryCode(name, legacy); writeInventoryCode(name, legacy); }
       }
     }catch(e){ console.error(e); return; }
-    db.channel('inventory-code-changes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'app_settings', filter: 'key=eq.inventory_access_code' }, function(payload){
+    if(inventoryCodeChannel){ db.removeChannel(inventoryCodeChannel); inventoryCodeChannel = null; }
+    inventoryCodeChannel = db.channel('inventory-code-changes-' + name)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'app_settings', filter: 'key=eq.' + inventoryCodeDbKey(name) }, function(payload){
         var row = payload.new;
         if(!row || !row.value) return;
-        sharedInventoryCode = row.value;
-        try{ localStorage.setItem(INVENTORY_CODE_KEY, row.value); }catch(e){}
+        setLocalInventoryCode(name, row.value);
       })
       .subscribe();
   }
-  function writeInventoryCode(value){
-    if(!db) return;
-    db.from('app_settings').upsert({ key: 'inventory_access_code', value: value, updated_at: new Date().toISOString() })
-      .then(function(res){ if(res.error) console.error(res.error); });
-  }
   function askInventoryCode(){
     if(inventoryUnlockedThisSession) return Promise.resolve(true);
-    var stored = sharedInventoryCode;
-    if(!stored){ try{ stored = localStorage.getItem(INVENTORY_CODE_KEY); }catch(e){} }
-    if(!stored) stored = INVENTORY_CODE_DEFAULT;
-    return askInput('Code d\'accès pour l\'Inventaire', '', 'text').then(function(code){
-      if(code !== null && code === stored){ inventoryUnlockedThisSession = true; return true; }
-      if(code !== null) toast('Code incorrect');
-      return false;
+    return ensureUserName().then(function(name){
+      if(!name) return false;
+      var stored = getLocalInventoryCode(name);
+      if(!stored){
+        return askInput('Crée ton code personnel pour l\'Inventaire', '', 'text').then(function(code1){
+          if(!code1) return false;
+          return askInput('Confirme le code', '', 'text').then(function(code2){
+            if(!code2 || code1 !== code2){ toast('Les codes ne correspondent pas'); return false; }
+            setLocalInventoryCode(name, code1);
+            writeInventoryCode(name, code1);
+            inventoryUnlockedThisSession = true;
+            toast(db ? 'Code personnel créé pour ' + name : 'Code créé sur cet appareil (hors ligne) — sera synchronisé une fois reconnecté');
+            return true;
+          });
+        });
+      }
+      return askInput('Ton code d\'accès pour l\'Inventaire', '', 'text').then(function(code){
+        if(code !== null && code === stored){ inventoryUnlockedThisSession = true; return true; }
+        if(code !== null) toast('Code incorrect');
+        return false;
+      });
     });
   }
   function changeInventoryCode(){
     askInventoryCode().then(function(ok){
       if(!ok) return;
+      var name = currentUser;
       askInput('Nouveau code d\'accès Inventaire', '', 'text').then(function(code1){
         if(!code1) return;
         askInput('Confirme le nouveau code', '', 'text').then(function(code2){
           if(!code2 || code1 !== code2){ toast('Les codes ne correspondent pas'); return; }
-          sharedInventoryCode = code1;
-          try{ localStorage.setItem(INVENTORY_CODE_KEY, code1); }catch(e){}
-          writeInventoryCode(code1);
-          toast('Code Inventaire changé pour toute l\'équipe');
+          setLocalInventoryCode(name, code1);
+          writeInventoryCode(name, code1);
+          toast('Ton code Inventaire a été changé');
         });
       });
     });
